@@ -127,3 +127,16 @@ native/.tools/
 __pycache__/
 
 
+
+# ── fnOS 适配：构建产物不入库 ─────────────────────────────
+# 背景：这些路径是 build.sh 的产出，不是源码。
+# 整目录忽略会误伤说明文件，因此精确到路径/文件名。
+webui/node_modules/
+webui/dist/
+/native/gopeed/cmd/wenxi-server/web/
+/fnos/app/bin/wenxi-server
+# fnos/app/bin/README.md 与 SOURCE-OFFER.md 必须保持跟踪（有意不忽略）
+
+# M2 构建产物与本地缓存（fnos/app/bin 下只保留 README 与 SOURCE-OFFER 入库）
+fnos/app/bin/wenxi-parser
+.build/

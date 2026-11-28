@@ -1,0 +1,467 @@
+#!/bin/bash
+# 文析助手 (AsterLink) fnOS 生命周期脚本 —— M2 双进程版
+#
+# 用法: main start | stop | status
+#   start  : 先起解析服务 wenxi-parser（失败则整体失败），再起 wenxi-server
+#   stop   : 反序停止（先 server 后 parser，避免 502 噪音）
+#   status : 双进程三态 —— 两个都活 exit 0 / 都停 exit 3 / 一活一死（异常）exit 1
+#
+# 约定：用户可见错误一律写 $TRIM_TEMP_LOGFILE，不向 stdout 输出任何内容。
+#
+# 双进程模型（见 08-M2-解析接入方案.md §4）：
+#   - wenxi-parser：Dart 解析服务，固定监听 127.0.0.1:8788（契约 §0，只绑本地，无鉴权，
+#     由 wenxi-server 的 /api/parse/* 反代对外）。Go 侧 parserUpstream 硬编码 8788，
+#     故此端口不可改，须与 parse_proxy.go 保持一致。
+#   - wenxi-server：Go 下载服务，监听 service_port（默认 8787），对外。
+#   - 两个 PID 文件分开（app.pid / parser.pid），stop_app 的 read_pid 会把内容当单个 PID 解析，
+#     绝不复用同一个文件。
+
+set -u
+
+LOG_FILE="${TRIM_PKGVAR:-/tmp}/info.log"
+PID_FILE="${TRIM_PKGVAR:-/tmp}/app.pid"              # 隶属 wenxi-server
+PARSER_PID_FILE="${TRIM_PKGVAR:-/tmp}/parser.pid"    # 隶属 wenxi-parser
+BIN="${TRIM_APPDEST:-}/bin/wenxi-server"
+PARSER_BIN="${TRIM_APPDEST:-}/bin/wenxi-parser"
+PARSER_LOG="${TRIM_PKGVAR:-/tmp}/parser.log"         # 与 info.log 分开，避免互相截断
+DATA_DIR="${TRIM_PKGVAR:-/tmp}"
+
+# server 端口优先级：TRIM_SERVICE_PORT > wizard_port > 8787
+PORT="${TRIM_SERVICE_PORT:-${wizard_port:-8787}}"
+# parser 端口：契约 §0 固定 8788，只绑 127.0.0.1（Go 反代上游硬编码此端口）
+PARSER_PORT="${ASTERLINK_PARSER_PORT:-8788}"
+
+# 停止等待上限（秒）
+STOP_WAIT=10
+# 启动后确认存活的等待上限（秒）
+START_WAIT=3
+
+# 单进程内部状态码（check_one_status 返回值）
+ST_RUNNING=0
+ST_STOPPED=1
+ST_ERROR=2
+
+log_msg() {
+    # { ...; } 2>/dev/null 而不是 `>> file 2>/dev/null`：后者在日志目录不存在时
+    # （如卸载/升级期 PKGVAR 已被清）重定向打开失败，bash 报错会漏到 stderr。
+    { printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "${LOG_FILE}"; } 2>/dev/null
+    return 0
+}
+
+# 写用户可见错误。优先 TRIM_TEMP_LOGFILE；仍然不污染 stdout/stderr
+fail_msg() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        { printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}"; } 2>/dev/null
+    fi
+    log_msg "ERROR: $1"
+}
+
+alive() {
+    [ -n "${1:-}" ] || return 1
+    kill -0 "$1" 2>/dev/null
+}
+
+# $1 = pid 文件
+read_pid() {
+    [ -r "${1}" ] || return 1
+    head -n 1 "${1}" 2>/dev/null | tr -d '[:space:]'
+}
+
+# $1 = pid 文件。返回 ST_RUNNING / ST_STOPPED / ST_ERROR。不修改文件状态。
+# 沿用 M1 语义：内容损坏（非数字/空）按"未运行"处理（可自愈），不报 ST_ERROR；
+# 真正的执行失败（如无读权限）才返回 ST_ERROR。
+check_one_status() {
+    local pidfile="${1}"
+    if [ ! -e "${pidfile}" ]; then
+        return ${ST_STOPPED}
+    fi
+    if [ ! -r "${pidfile}" ]; then
+        log_msg "pid file exists but not readable: ${pidfile}"
+        return ${ST_ERROR}
+    fi
+    local pid
+    pid="$(read_pid "${pidfile}")" || return ${ST_ERROR}
+    if [ -z "${pid}" ]; then
+        log_msg "pid file is empty: ${pidfile}"
+        return ${ST_STOPPED}
+    fi
+    case "${pid}" in
+        *[!0-9]*)
+            log_msg "pid file content not numeric (${pid}), treat as stopped: ${pidfile}"
+            return ${ST_STOPPED}
+            ;;
+    esac
+    if alive "${pid}"; then
+        return ${ST_RUNNING}
+    fi
+    return ${ST_STOPPED}
+}
+
+# 双进程合成状态：
+#   两个都 ST_RUNNING → ST_RUNNING
+#   两个都 ST_STOPPED → ST_STOPPED
+#   其余（一活一死 / 任一 ST_ERROR）→ ST_ERROR（异常，宁可报异常也不假装正常）
+check_all_status() {
+    local s_server s_parser
+    check_one_status "${PID_FILE}";        s_server=$?
+    check_one_status "${PARSER_PID_FILE}"; s_parser=$?
+    if [ "${s_server}" = "${ST_RUNNING}" ] && [ "${s_parser}" = "${ST_RUNNING}" ]; then
+        return ${ST_RUNNING}
+    fi
+    if [ "${s_server}" = "${ST_STOPPED}" ] && [ "${s_parser}" = "${ST_STOPPED}" ]; then
+        return ${ST_STOPPED}
+    fi
+    return ${ST_ERROR}
+}
+
+# $1 = pid 文件
+cleanup_stale_pidfile() {
+    if [ -e "${1}" ]; then
+        log_msg "removing stale pid file: ${1}"
+        rm -f "${1}" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
+# 只裁剪首尾空白，**保留路径内部空格**（下载目录名可能含空格，如 ".../dir with space"）
+trim_spaces() {
+    printf '%s' "${1}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# 从 TRIM_DATA_SHARE_PATHS 取**第一个合法绝对路径**作为下载目录；没有则回落 PKGVAR/downloads。
+#
+# 分隔符是未确定项：飞牛文档只写了"用这个变量"，没有写明多 share 时的格式
+# （fnpack-reference.md 与 developer.fnnas.com 快照均未覆盖），属「需实机验证」。
+# install_callback 已把 TRIM_DATA_SHARE_PATHS 原样写进 install.log，实机装一次即可确认。
+#
+# 实现上不赌分隔符，而是先看数据长什么样：
+#   - 若按空白切能得到 ≥2 个各自以 '/' 开头的段，说明空白才可能是分隔符
+#     （单个路径里含空格时，空格后的部分不以 '/' 开头，因此不会误判）。
+#     此时按空白切取第一个。这样能避开"按 ':' 切把 '/a /b' 粘成 '/a/b'"的静默错位
+#     —— mkdir -p '/a/b' 往往能成功，下载会落到错地方且无人报错。
+#   - 否则按 ':' 切（与 T3 的 Go 侧一致），取第一个合法绝对路径。
+#   - 都没有则回落 $TRIM_PKGVAR/downloads。
+# 可写性不在这里判断（交给 start_app，失败时回落 PKGVAR 并报错）。
+# 判定依据与原始值都写进 info.log，实机对照 install.log 即可确认真实格式。
+resolve_download_dir() {
+    local paths="${TRIM_DATA_SHARE_PATHS:-}"
+    local c trimmed first_abs="" first_ws="" ws_count=0 chosen="" rule=""
+    local oldifs="${IFS}"
+
+    if [ -z "${paths}" ]; then
+        printf '%s' "${DATA_DIR}/downloads"
+        return 0
+    fi
+
+    # --- 空白切：统计"以 / 开头的段"数量与第一个 ---
+    IFS=$' \t'
+    for c in ${paths}; do
+        trimmed="$(trim_spaces "${c}")"
+        case "${trimmed}" in
+            /?*) ;;
+            *) continue ;;
+        esac
+        ws_count=$((ws_count + 1))
+        [ -n "${first_ws}" ] || first_ws="${trimmed}"
+    done
+    IFS="${oldifs}"
+
+    # --- ':' 切：第一个合法绝对路径 ---
+    IFS=':'
+    for c in ${paths}; do
+        trimmed="$(trim_spaces "${c}")"
+        case "${trimmed}" in
+            /?*) ;;
+            *) continue ;;
+        esac
+        [ -n "${first_abs}" ] || first_abs="${trimmed}"
+    done
+    IFS="${oldifs}"
+
+    if [ "${ws_count}" -ge 2 ]; then
+        # 多个 '/' 开头段 = 空白是分隔符；':' 的结果一定是粘连出来的假路径，弃用
+        chosen="${first_ws}"
+        rule="whitespace（空白可切出 ${ws_count} 个绝对路径段，判定分隔符为空白；需实机确认后回写文档）"
+        if [ -n "${first_abs}" ] && [ "${first_abs}" != "${first_ws}" ]; then
+            log_msg "WARN: colon-split candidate [${first_abs}] looks like concatenation; using whitespace first [${first_ws}]; raw=[${paths}]"
+        fi
+    elif [ -n "${first_abs}" ]; then
+        chosen="${first_abs}"
+        rule="colon"
+    fi
+
+    if [ -n "${chosen}" ]; then
+        log_msg "download dir=[${chosen}] via ${rule}; raw TRIM_DATA_SHARE_PATHS=[${paths}] (ws_segments=${ws_count})"
+        printf '%s' "${chosen}"
+    else
+        log_msg "no absolute path in TRIM_DATA_SHARE_PATHS [${paths}]; fallback ${DATA_DIR}/downloads"
+        printf '%s' "${DATA_DIR}/downloads"
+    fi
+}
+
+# 确认目录可用（能建、能写）；不可用返回 1
+ensure_writable_dir() {
+    local dir="$1"
+    [ -n "${dir}" ] || return 1
+    mkdir -p "${dir}" >> "${LOG_FILE}" 2>&1 || return 1
+    [ -w "${dir}" ] || return 1
+    return 0
+}
+
+chown_if_root() {
+    local dir="$1"
+    if [ -n "${TRIM_RUN_USERNAME:-}" ] && [ "$(id -un 2>/dev/null)" = "root" ]; then
+        chown -R "${TRIM_RUN_USERNAME}:${TRIM_RUN_GROUPNAME:-${TRIM_RUN_USERNAME}}" \
+            "${dir}" >> "${LOG_FILE}" 2>&1 || true
+    fi
+}
+
+# $1=bin $2=pid文件 $3=日志 $4=名字。拉起单个进程并确认存活。
+start_one() {
+    local bin="$1" pidfile="$2" logfile="$3" name="$4"
+
+    # 自修复：fnpack 在某些情况下会丢失执行权限，这里兜底
+    if [ -e "${bin}" ]; then
+        chmod 0755 "${bin}" 2>/dev/null || true
+    fi
+    if [ ! -x "${bin}" ]; then
+        fail_msg "${name} 二进制缺失或不可执行: ${bin}。请重新安装应用，或确认 app/bin/$(basename "${bin}") 已随包提供。"
+        return 1
+    fi
+
+    nohup "${bin}" >> "${logfile}" 2>&1 &
+    local pid=$!
+    printf '%s\n' "${pid}" > "${pidfile}" 2>/dev/null || {
+        kill -TERM "${pid}" 2>/dev/null
+        fail_msg "无法写入 pid 文件: ${pidfile}。"
+        return 1
+    }
+
+    local waited=0
+    while [ "${waited}" -lt "${START_WAIT}" ]; do
+        sleep 1
+        waited=$((waited + 1))
+        if check_one_status "${pidfile}"; then
+            log_msg "${name} started pid=${pid} (confirmed after ${waited}s)"
+            return 0
+        fi
+    done
+
+    log_msg "${name} exited right after start, last 20 log lines follow"
+    tail -n 20 "${logfile}" >> "${logfile}.startup" 2>/dev/null
+    rm -f "${pidfile}" 2>/dev/null
+    fail_msg "${name} 启动失败，请查看日志: ${logfile}"
+    return 1
+}
+
+# $1=pid文件 $2=名字。优雅停止单个进程（TERM → 等 STOP_WAIT 秒 → KILL）。
+stop_one() {
+    local pidfile="$1" name="$2"
+    log_msg "stopping ${name}"
+
+    if [ ! -e "${pidfile}" ]; then
+        log_msg "no pid file for ${name}, nothing to stop"
+        return 0
+    fi
+
+    local pid
+    pid="$(read_pid "${pidfile}")" || {
+        fail_msg "无法读取 pid 文件: ${pidfile}。"
+        return 1
+    }
+
+    case "${pid}" in
+        ""|*[!0-9]*)
+            log_msg "pid file invalid (${pid:-empty}) for ${name}, removing"
+            rm -f "${pidfile}" 2>/dev/null
+            return 0
+            ;;
+    esac
+
+    if ! alive "${pid}"; then
+        log_msg "pid ${pid} (${name}) not running, removing pid file"
+        rm -f "${pidfile}" 2>/dev/null
+        return 0
+    fi
+
+    # kill 不落日志：日志目录缺失时 `>> log` 重定向失败会让信号根本发不出去
+    kill -TERM "${pid}" 2>/dev/null || true
+    local count=0
+    while alive "${pid}" && [ "${count}" -lt "${STOP_WAIT}" ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+
+    if alive "${pid}"; then
+        # parser 的 /parse 可能正打上游网盘（最长 45s 量级），STOP_WAIT=10 后 KILL
+        # 是可接受的（无状态、无未落盘数据）；记一行便于日后排查"为什么某次解析中断"。
+        log_msg "pid ${pid} (${name}) still alive after ${STOP_WAIT}s, sending KILL${name:+ (killed after timeout)}"
+        kill -KILL "${pid}" 2>/dev/null || true
+        sleep 1
+        if alive "${pid}"; then
+            fail_msg "无法停止 ${name} 进程 (pid=${pid})，请手动结束该进程后重试。"
+            return 1
+        fi
+    fi
+
+    rm -f "${pidfile}" 2>/dev/null
+    log_msg "${name} stopped"
+    return 0
+}
+
+start_app() {
+    # 双进程三态自愈：都活=跳过；半死=先清理再启动；都停=直接启动
+    check_all_status
+    case $? in
+        ${ST_RUNNING})
+            log_msg "already running, skip start"
+            return 0
+            ;;
+        ${ST_ERROR})
+            log_msg "half-dead state detected (one of parser/server alive), cleaning up before start"
+            stop_app || {
+                fail_msg "存在残留进程且无法清理，请手动结束或重启设备。"
+                return 1
+            }
+            ;;
+    esac
+
+    if [ -z "${TRIM_APPDEST:-}" ] || [ ! -d "${TRIM_APPDEST}" ]; then
+        fail_msg "应用目录不存在: ${TRIM_APPDEST:-<未设置>}。"
+        return 1
+    fi
+
+    local dl_dir
+    dl_dir="$(resolve_download_dir)"
+
+    # 运行数据目录在 start 时以运行用户创建（install_init 不预建，避免安装期
+    # 以 root 留下 root-owned 目录、运行用户写不进）。fnOS 升级/恢复时它可能
+    # 已存在但归 root 所有，照 BiliMusic 模式尝试修复写权限；修不好就在这里
+    # 明确报错，不要等到写 pid 文件 / Bolt 存储时以更隐晦的方式失败。
+    # 注：mkdir 不带 `>> "${LOG_FILE}"` —— 日志就在 DATA_DIR 里，目录还不存在时
+    # 重定向会先失败，mkdir 根本不会执行（旧写法的隐藏坑）。
+    if [ ! -d "${DATA_DIR}" ]; then
+        if ! mkdir -p "${DATA_DIR}" 2>/dev/null; then
+            fail_msg "无法创建运行数据目录: ${DATA_DIR}。"
+            return 1
+        fi
+        chown_if_root "${DATA_DIR}"
+    fi
+    # fnOS 升级/恢复时数据目录可能归 root 所有，这里尝试修复写权限
+    if [ ! -w "${DATA_DIR}" ]; then
+        chmod -R u+w "${DATA_DIR}" 2>/dev/null || true
+        chown_if_root "${DATA_DIR}"
+    fi
+    if [ ! -w "${DATA_DIR}" ]; then
+        fail_msg "运行数据目录不可写: ${DATA_DIR}（$(ls -ld "${DATA_DIR}" 2>/dev/null | awk '{print $1, $3":"$4}')）。请在飞牛「应用设置」中检查可写目录后重试。"
+        return 1
+    fi
+
+    if ! ensure_writable_dir "${dl_dir}"; then
+        local fallback="${DATA_DIR}/downloads"
+        log_msg "download dir ${dl_dir} unusable (exists=$( [ -e "${dl_dir}" ] && echo y || echo n ), writable=$( [ -w "${dl_dir}" ] && echo y || echo n )), falling back to ${fallback}"
+        if ! ensure_writable_dir "${fallback}"; then
+            fail_msg "无法创建下载目录: ${dl_dir}（回落目录 ${fallback} 也不可写）。请在飞牛「应用设置」中检查可写目录后重试。"
+            return 1
+        fi
+        dl_dir="${fallback}"
+    fi
+    chown_if_root "${dl_dir}"
+
+    # ---- 导出运行环境 ----
+    export ASTERLINK_PORT="${PORT}"
+    export ASTERLINK_DATA_DIR="${DATA_DIR}"
+    export ASTERLINK_DOWNLOAD_DIR="${dl_dir}"
+    # M1 默认不启用 API Token；置空即不鉴权（鉴权结论见 T5）
+    export ASTERLINK_API_TOKEN="${ASTERLINK_API_TOKEN:-}"
+
+    # M2：必须显式 export HOME/PUB_CACHE/XDG_DATA_HOME（08 文档 §4.1）。
+    #  - 构建期：dart pub get 把状态写 $HOME，$HOME 不可写会硬失败（T8 实测）——
+    #    此处是运行期，但同一套落点思路：$TRIM_PKGVAR 是 fpk 里唯一保证可写的目录。
+    #  - 运行期防密钥落 /tmp：vendor/flutter_secure_storage 的 rootDirectory() 在
+    #    XDG_DATA_HOME、$HOME 都取不到时会落到系统临时目录（重启即丢、多用户互踩）。
+    #    账号功能（M2）会写密钥，故把 HOME 钉到确定且持久的落点，**不是**为了让进程能起来
+    #    （T8 实测：无 HOME 也能起 /health）。
+    #    与 Go 侧 resolveDataDir() 优先级一致：ASTERLINK_DATA_DIR > TRIM_PKGVAR。
+    export HOME="${ASTERLINK_DATA_DIR:-${TRIM_PKGVAR:-/tmp}}"
+    export PUB_CACHE="${HOME}/.pub-cache"
+    export XDG_DATA_HOME="${HOME}/.local/share"
+    mkdir -p "${HOME}" "${PUB_CACHE}" "${XDG_DATA_HOME}" 2>/dev/null || true
+
+    # parser 固定监听 127.0.0.1:8788（契约 §0，只绑本地，无鉴权，由 server 反代对外）。
+    # ASTERLINK_PARSER_URL（08§4.2 文档名）是 goserver2 parserAddr() 的**优先**变量
+    # （ASTERLINK_PARSER_ADDR 留作别名），导出让反代与 parser 端口严格耦合——即便日后改
+    # ASTERLINK_PARSER_PORT，/api/parse 反代也跟着走。缺省 8788 时行为与不设一字不差。
+    export ASTERLINK_PARSER_PORT="${PARSER_PORT}"
+    export ASTERLINK_PARSER_URL="http://127.0.0.1:${PARSER_PORT}"
+
+    log_msg "starting wenxi-parser port=${PARSER_PORT} (loopback) + wenxi-server port=${PORT} data=${DATA_DIR} downloads=${dl_dir}"
+    cd "${TRIM_APPDEST}" || {
+        fail_msg "无法进入应用目录: ${TRIM_APPDEST}"
+        return 1
+    }
+
+    # 先起 parser —— 它失败则整体失败，不要让 server 起来后以为解析可用
+    # （否则桌面图标是绿的，但所有解析请求都 502："应用坏了但状态正常"）。
+    start_one "${PARSER_BIN}" "${PARSER_PID_FILE}" "${PARSER_LOG}" "wenxi-parser" \
+        || { fail_msg "解析服务启动失败，请查看日志: ${PARSER_LOG}"; return 1; }
+
+    # 再起 server；其 /api/parse/* 反代缺省指向 127.0.0.1:8788（与上面 parser 端口一致）
+    if ! start_one "${BIN}" "${PID_FILE}" "${LOG_FILE}" "wenxi-server"; then
+        # server 起不来时把刚起的 parser 收掉，避免留孤儿（半死）
+        log_msg "wenxi-server failed to start, stopping parser to avoid orphan"
+        stop_one "${PARSER_PID_FILE}" "wenxi-parser" >/dev/null 2>&1
+        fail_msg "下载服务启动失败，请查看日志: ${LOG_FILE}"
+        return 1
+    fi
+
+    return 0
+}
+
+stop_app() {
+    # 反序：先停 server（对外端口，先摘掉流量入口，避免 parser 已关时反代 502 噪音）
+    local rc=0
+    stop_one "${PID_FILE}"       "wenxi-server" || rc=1
+    stop_one "${PARSER_PID_FILE}" "wenxi-parser" || rc=1
+    return ${rc}
+}
+
+case "${1:-}" in
+    start)
+        start_app
+        exit $?
+        ;;
+    stop)
+        stop_app
+        exit $?
+        ;;
+    status)
+        check_all_status
+        st=$?
+        case "${st}" in
+            ${ST_RUNNING})
+                exit 0
+                ;;
+            ${ST_STOPPED})
+                # 都停了：清掉可能残留的脏 pid 文件，报"未运行"
+                cleanup_stale_pidfile "${PID_FILE}"
+                cleanup_stale_pidfile "${PARSER_PID_FILE}"
+                exit 3
+                ;;
+            *)
+                # ST_ERROR = 一活一死 / 异常：报异常，好过假装正常。
+                # 不在此处自动清理——留给 start 的自愈路径，让应用中心如实显示"异常"。
+                fail_msg "应用状态异常：解析/下载服务有一个残留（半死），请到应用中心查看日志，或重新启动应用自愈。"
+                exit 1
+                ;;
+        esac
+        ;;
+    "")
+        fail_msg "缺少操作参数，支持: start | stop | status"
+        exit 1
+        ;;
+    *)
+        fail_msg "不支持的操作: ${1}，支持: start | stop | status"
+        exit 1
+        ;;
+esac

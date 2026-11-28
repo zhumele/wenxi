@@ -1,0 +1,30 @@
+name: asterlink_parser
+description: Headless HTTP parser service for AsterLink (文析助手) share links, extracted from the Flutter app so it can run as a fnOS (飞牛) application backend.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+
+dependencies:
+  # Version-pinned to the upstream wenxi 2.4.5 lockfile so the copied parser
+  # source behaves identically to the app.
+  crypto: 3.0.7
+  pointycastle: 4.0.0
+  html: 0.15.7
+  dio: 5.11.1
+  path: 1.9.1
+  collection: 1.19.1
+  ffi: 2.2.0
+  xml: 7.0.1
+
+  # Headless stand-ins for the two Flutter packages the parser core reaches.
+  # See vendor/ and lib/src/flutter_shim.dart for what is and is not covered.
+  flutter:
+    path: vendor/flutter
+  flutter_secure_storage:
+    path: vendor/flutter_secure_storage
+
+dev_dependencies:
+  test: ^1.25.0
+  http: ^1.2.0

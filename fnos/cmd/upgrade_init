@@ -1,0 +1,48 @@
+#!/bin/bash
+# upgrade_init：升级文件覆盖之前执行
+#
+# 目标：升级前停服务，避免"二进制被覆盖但旧进程还在跑"导致的新旧版本混跑。
+# 与 install_init 的差别：这里不新建目录（已存在），只做状态收敛。
+# 约束：可重复执行；不向 stdout 输出。
+
+set -u
+
+CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+VAR_DIR="${TRIM_PKGVAR:-}"
+
+log() {
+    if [ -n "${VAR_DIR}" ]; then
+        # { ...; } 2>/dev/null：日志目录缺失时 >> 打开失败的 bash 报错不许刷屏
+        { printf '%s - upgrade_init: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" \
+            >> "${VAR_DIR}/info.log"; } 2>/dev/null
+    fi
+}
+
+log "begin ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?}"
+
+# 记录升级前版本，便于实机核对 version 单调递增（同版本重装会报 10236）
+{
+    printf '%s upgrade %s -> %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "${TRIM_OLD_APPVER:-<unset>}" "${TRIM_APPVER:-<unset>}" >> "${VAR_DIR}/upgrade.log"
+} 2>/dev/null || true
+
+if [ -x "${CMD_DIR}/main" ]; then
+    if "${CMD_DIR}/main" status; then
+        log "service running, stopping before upgrade"
+        if ! "${CMD_DIR}/main" stop; then
+            log "stop failed during upgrade_init"
+            if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+                printf '升级前未能停止旧版本服务进程，升级完成后请手动重启应用。\n' \
+                    > "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+            fi
+        fi
+    else
+        log "service not running"
+    fi
+else
+    log "cmd/main missing, nothing to stop"
+fi
+
+log "done"
+exit 0

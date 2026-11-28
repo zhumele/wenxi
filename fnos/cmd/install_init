@@ -1,0 +1,15 @@
+#!/bin/bash
+# install_init：安装文件展开之前执行
+#
+# 照同机跑通的 BiliMusic（/var/apps/bilimusic/cmd/install_init）模式从简：
+# 安装阶段 TRIM_PKGVAR 可能尚未创建、且其上级目录可能归 root 所有，这里
+# **不做任何目录写入** —— 曾经在这里 mkdir downloads，若安装以 root 运行
+# 会留下 root-owned 目录，运行用户写不进 → Bolt 存储失败 → 起不来。
+# 运行数据目录（含 downloads）由 cmd/main 在 start 时以运行用户创建，
+# 并带写权限修复（chmod -R u+w / chown_if_root）。
+# install_callback / upgrade_callback 需要的日志目录均自带 mkdir -p，不依赖这里。
+# 约束：可重复执行；不向 stdout 输出。
+
+set -u
+
+exit 0

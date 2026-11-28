@@ -1,0 +1,41 @@
+#!/bin/bash
+# uninstall_init：卸载前执行
+#
+# 目标：先把服务停掉再让系统删文件，避免残留进程占着二进制/端口。
+# 注意：这里只停进程，不删数据 —— 用户数据由系统按飞牛策略处理。
+# 约束：可重复执行；不向 stdout 输出。
+
+set -u
+
+CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+VAR_DIR="${TRIM_PKGVAR:-}"
+
+log() {
+    if [ -n "${VAR_DIR}" ]; then
+        # { ...; } 2>/dev/null：PKGVAR 已被清理时 >> 打开失败的 bash 报错不许刷屏
+        { printf '%s - uninstall_init: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" \
+            >> "${VAR_DIR}/info.log"; } 2>/dev/null
+    fi
+}
+
+log "begin"
+
+if [ -x "${CMD_DIR}/main" ]; then
+    if "${CMD_DIR}/main" status; then
+        log "service running, stopping"
+        if ! "${CMD_DIR}/main" stop; then
+            log "stop returned non-zero; continue uninstall anyway"
+            if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+                printf '卸载时未能正常停止服务进程，如仍有端口占用请重启 NAS 后卸载。\n' \
+                    > "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+            fi
+        fi
+    else
+        log "service not running"
+    fi
+else
+    log "cmd/main not executable, skip stop"
+fi
+
+log "done"
+exit 0

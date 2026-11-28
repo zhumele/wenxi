@@ -1,0 +1,16 @@
+{
+  "name": "asterlink-webui",
+  "private": true,
+  "version": "2.5.0",
+  "type": "module",
+  "description": "AsterLink (文析助手) fnOS Web UI - M1",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  }
+}

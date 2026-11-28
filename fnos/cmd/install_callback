@@ -1,0 +1,84 @@
+#!/bin/bash
+# install_callback：安装完成之后执行
+#
+# 核心用途：把 install 阶段的环境变量快照写进 $TRIM_PKGVAR/install.log。
+# 这是实机确认 TRIM_DATA_SHARE_PATHS 实际格式（分隔符、是否含空白、目录层级）
+# 的唯一可靠手段 —— 下载落盘位置依赖这个格式，不能靠猜。
+#
+# 约束：可重复执行；不向 stdout 输出；失败不阻断安装（除 VAR 目录不可写）。
+
+set -u
+
+LOG_DIR="${TRIM_PKGVAR:-}"
+LOG="${LOG_DIR}/install.log"
+
+# 若 PKGVAR 不可写，退到 PKGTMP；再不行就静默退出（不阻断安装）
+if [ -z "${LOG_DIR}" ] || ! mkdir -p "${LOG_DIR}" 2>/dev/null; then
+    LATEST_LOG="${TRIM_TEMP_LOGFILE:-}"
+    if [ -n "${LATEST_LOG}" ]; then
+        printf 'install_callback: TRIM_PKGVAR 不可写，无法写 install.log\n' > "${LATEST_LOG}" 2>/dev/null
+    fi
+    exit 0
+fi
+
+if ! { : >> "${LOG}"; } 2>/dev/null; then
+    LOG="${TRIM_PKGTMP:-/tmp}/install.log"
+    mkdir -p "$(dirname "${LOG}")" 2>/dev/null || true
+fi
+
+{
+    echo "=================================================================="
+    echo "=== install_callback $(date '+%Y-%m-%d %H:%M:%S %z') ==="
+    echo "--- 应用标识 ---"
+    echo "TRIM_APPNAME=${TRIM_APPNAME:-}"
+    echo "TRIM_APPVER=${TRIM_APPVER:-}"
+    echo "TRIM_OLD_APPVER=${TRIM_OLD_APPVER:-}"
+    echo "TRIM_APP_STATUS=${TRIM_APP_STATUS:-}"
+    echo "--- 路径（下载目录依赖这一段） ---"
+    echo "TRIM_APPDEST=${TRIM_APPDEST:-}"
+    echo "TRIM_APPDEST_VOL=${TRIM_APPDEST_VOL:-}"
+    echo "TRIM_PKGETC=${TRIM_PKGETC:-}"
+    echo "TRIM_PKGVAR=${TRIM_PKGVAR:-}"
+    echo "TRIM_PKGTMP=${TRIM_PKGTMP:-}"
+    echo "TRIM_PKGHOME=${TRIM_PKGHOME:-}"
+    echo "TRIM_PKGMETA=${TRIM_PKGMETA:-}"
+    echo "--- 共享目录（关键：确认分隔符与路径形态） ---"
+    echo "TRIM_DATA_SHARE_PATHS=${TRIM_DATA_SHARE_PATHS:-<unset>}"
+    echo "TRIM_DATA_ACCESSIBLE_PATHS=${TRIM_DATA_ACCESSIBLE_PATHS:-<unset>}"
+    echo "--- 网络 / 端口 ---"
+    echo "TRIM_SERVICE_PORT=${TRIM_SERVICE_PORT:-<unset>}"
+    echo "wizard_port=${wizard_port:-<unset>}"
+    echo "--- 用户 ---"
+    echo "TRIM_USERNAME=${TRIM_USERNAME:-}"
+    echo "TRIM_GROUPNAME=${TRIM_GROUPNAME:-}"
+    echo "TRIM_UID=${TRIM_UID:-}"
+    echo "TRIM_GID=${TRIM_GID:-}"
+    echo "TRIM_RUN_USERNAME=${TRIM_RUN_USERNAME:-}"
+    echo "TRIM_RUN_GROUPNAME=${TRIM_RUN_GROUPNAME:-}"
+    echo "TRIM_RUN_UID=${TRIM_RUN_UID:-}"
+    echo "TRIM_RUN_GID=${TRIM_RUN_GID:-}"
+    echo "--- 系统 ---"
+    echo "TRIM_SYS_ARCH=${TRIM_SYS_ARCH:-<unset>}"
+    echo "TRIM_SYS_VERSION=${TRIM_SYS_VERSION:-}"
+    echo "TRIM_KERNEL_VERSION=${TRIM_KERNEL_VERSION:-}"
+    echo "TRIM_SYS_LANGUAGE=${TRIM_SYS_LANGUAGE:-}"
+    echo "--- 二进制落地检查 ---"
+    BIN_PATH="${TRIM_APPDEST:-}/bin/wenxi-server"
+    if [ -x "${BIN_PATH}" ]; then
+        echo "wenxi-server=present-executable"
+    elif [ -e "${BIN_PATH}" ]; then
+        echo "wenxi-server=present-not-executable"
+    else
+        echo "wenxi-server=missing (${BIN_PATH})"
+    fi
+    echo "--- 版本戳（用于确认本包为哪一版骨架） ---"
+    echo "asterlink-fnos-skeleton=2.5.1"
+    echo "=================================================================="
+} >> "${LOG}" 2>&1
+
+# install.log 属于运行数据，owner 交给运行用户，避免 main 写不进去
+if [ -n "${TRIM_RUN_USERNAME:-}" ] && [ "$(id -un 2>/dev/null)" = "root" ]; then
+    chown "${TRIM_RUN_USERNAME}:${TRIM_RUN_GROUPNAME:-${TRIM_RUN_USERNAME}}" "${LOG}" 2>/dev/null || true
+fi
+
+exit 0

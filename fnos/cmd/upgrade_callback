@@ -1,0 +1,56 @@
+#!/bin/bash
+# upgrade_callback：升级文件覆盖之后执行
+#
+# 目标：核对新二进制是否落地、把环境快照追加到 install.log（同一文件便于实机对照），
+#       然后尝试把服务拉起来 —— 升级前被 upgrade_init 停掉的服务需要恢复运行。
+# 约束：可重复执行；不向 stdout 输出；失败信息写 $TRIM_TEMP_LOGFILE。
+
+set -u
+
+CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+VAR_DIR="${TRIM_PKGVAR:-}"
+LOG_DIR="${VAR_DIR:-${TRIM_PKGTMP:-/tmp}}"
+LOG="${LOG_DIR}/install.log"
+
+if [ -n "${VAR_DIR}" ] && mkdir -p "${VAR_DIR}" 2>/dev/null; then
+    :
+else
+    LOG="${TRIM_PKGTMP:-/tmp}/install.log"
+    mkdir -p "$(dirname "${LOG}")" 2>/dev/null || true
+fi
+
+# 外层 { ...; } 2>/dev/null：LOG 目录仍建不出来时 >> 打开失败的 bash 报错不许刷屏
+{
+{
+    echo "=================================================================="
+    echo "=== upgrade_callback $(date '+%Y-%m-%d %H:%M:%S %z') ==="
+    echo "TRIM_APPNAME=${TRIM_APPNAME:-}"
+    echo "TRIM_OLD_APPVER=${TRIM_OLD_APPVER:-<unset>}"
+    echo "TRIM_APPVER=${TRIM_APPVER:-<unset>}"
+    echo "TRIM_APPDEST=${TRIM_APPDEST:-}"
+    echo "TRIM_PKGVAR=${TRIM_PKGVAR:-}"
+    echo "TRIM_DATA_SHARE_PATHS=${TRIM_DATA_SHARE_PATHS:-<unset>}"
+    echo "TRIM_SERVICE_PORT=${TRIM_SERVICE_PORT:-<unset>}"
+    echo "TRIM_SYS_ARCH=${TRIM_SYS_ARCH:-<unset>}"
+    BIN_PATH="${TRIM_APPDEST:-}/bin/wenxi-server"
+    if [ -x "${BIN_PATH}" ]; then
+        echo "wenxi-server=present-executable"
+    elif [ -e "${BIN_PATH}" ]; then
+        echo "wenxi-server=present-not-executable"
+    else
+        echo "wenxi-server=missing (${BIN_PATH})"
+    fi
+    echo "=================================================================="
+    } >> "${LOG}" 2>&1
+} 2>/dev/null || true
+
+# 恢复服务：旧版本装在运行中的，升级后应继续可用
+if [ -x "${CMD_DIR}/main" ]; then
+    if ! "${CMD_DIR}/main" start; then
+        printf '升级已完成，但服务未能自动启动，请到应用中心手动启动「文析助手」。\n' \
+            > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+        exit 0
+    fi
+fi
+
+exit 0

@@ -1,0 +1,45 @@
+#!/bin/bash
+# config_init：用户在「应用设置」里改配置、提交之前执行
+#
+# 目标：校验即将生效的值，不合格就退出非 0 让系统拒绝本次修改。
+# 当前可配项：wizard_port（端口）。下载目录由 data-share 决定，不可在此修改。
+# 约束：可重复执行；不向 stdout 输出；错误写 $TRIM_TEMP_LOGFILE。
+
+set -u
+
+VAR_DIR="${TRIM_PKGVAR:-}"
+
+log() {
+    if [ -n "${VAR_DIR}" ]; then
+        printf '%s - config_init: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" \
+            >> "${VAR_DIR}/info.log" 2>/dev/null
+    fi
+}
+
+die() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    fi
+    log "ERROR: $1"
+    exit 1
+}
+
+log "begin"
+
+# 端口校验：只在有新值传入时校验，避免空值误判
+if [ -n "${wizard_port:-}" ]; then
+    case "${wizard_port}" in
+        *[!0-9]*)
+            die "端口配置无效：${wizard_port}。端口只能是数字。"
+            ;;
+    esac
+    if [ "${#wizard_port}" -lt 2 ] || [ "${#wizard_port}" -gt 5 ]; then
+        die "端口配置无效：${wizard_port}。端口需为 2-5 位数字。"
+    fi
+    if [ "${wizard_port}" -lt 1024 ] || [ "${wizard_port}" -gt 65535 ]; then
+        die "端口配置无效：${wizard_port}。建议使用 1024-65535 之间的端口。"
+    fi
+fi
+
+log "done"
+exit 0

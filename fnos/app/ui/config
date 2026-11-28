@@ -1,0 +1,18 @@
+{
+  ".url": {
+    "asterlink.Application": {
+      "title": "文析助手",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "http",
+      "port": "8787",
+      "url": "/",
+      "allUsers": true,
+      "control": {
+        "accessPerm": "readonly",
+        "portPerm": "readonly",
+        "pathPerm": "hidden"
+      }
+    }
+  }
+}

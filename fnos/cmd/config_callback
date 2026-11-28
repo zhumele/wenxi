@@ -1,0 +1,49 @@
+#!/bin/bash
+# config_callback：配置变更生效之后执行
+#
+# 目标：端口等配置变更需要重启服务才生效，这里做收敛并记录。
+#       用户改完配置不必自己去找重启按钮。
+# 约束：可重复执行；不向 stdout 输出。
+
+set -u
+
+CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+VAR_DIR="${TRIM_PKGVAR:-}"
+
+log() {
+    if [ -n "${VAR_DIR}" ]; then
+        printf '%s - config_callback: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" \
+            >> "${VAR_DIR}/info.log" 2>/dev/null
+    fi
+}
+
+log "begin port=${TRIM_SERVICE_PORT:-<unset>} wizard_port=${wizard_port:-<unset>}"
+
+{
+    printf '%s config changed: TRIM_SERVICE_PORT=%s wizard_port=%s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "${TRIM_SERVICE_PORT:-<unset>}" "${wizard_port:-<unset>}"
+} >> "${VAR_DIR}/config.log" 2>/dev/null || true
+
+if [ ! -x "${CMD_DIR}/main" ]; then
+    log "cmd/main missing, skip restart"
+    exit 0
+fi
+
+# 只在服务原本运行中时才重启；未运行则不主动拉起（尊重用户手动停止的状态）
+if "${CMD_DIR}/main" status; then
+    log "service running, restarting to apply new config"
+    "${CMD_DIR}/main" stop
+    if ! "${CMD_DIR}/main" start; then
+        printf '配置已保存，但服务重启失败。请到应用中心手动启动「文析助手」。\n' \
+            > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+        log "restart failed"
+        exit 0
+    fi
+    log "restarted"
+else
+    log "service not running, config applied on next start"
+fi
+
+log "done"
+exit 0

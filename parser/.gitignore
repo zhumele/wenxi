@@ -1,0 +1,13 @@
+# Build output — rebuild with:
+#   dart compile exe bin/server.dart -o out/asterlink-parser
+/out/
+
+# Pub/dart tooling state
+.dart_tool/
+.packages
+pubspec.lock.bak
+
+# Not ignored on purpose:
+#   lib/        verbatim copy of upstream wenxi/lib/ — must stay committed so
+#               the port is reproducible and rebases are reviewable
+#   vendor/     the two Flutter stand-in packages — part of the deliverable

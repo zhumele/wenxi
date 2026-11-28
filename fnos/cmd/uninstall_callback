@@ -1,0 +1,43 @@
+#!/bin/bash
+# uninstall_callback：卸载完成之后执行
+#
+# 目标：确认没有残留进程；把卸载事件记到临时目录（PKGVAR 可能已被系统清理）。
+# 不主动删 $TRIM_PKGVAR，避免误删用户下载记录（数据保留策略由系统决定）。
+# 约束：可重复执行；不向 stdout 输出；日志失败绝不影响退出码、不向 stderr 刷屏。
+
+set -u
+
+VAR_DIR="${TRIM_PKGVAR:-}"
+TMP_DIR="${TRIM_PKGTMP:-${TMPDIR:-/tmp}}"
+UNINSTALL_LOG="${TMP_DIR}/asterlink-uninstall.log"
+
+# 卸载期 @apptemp 可能已被系统清掉（实录 /var/log/apps/asterlink.log：
+# "line 17: .../asterlink-uninstall.log: No such file or directory"）。
+# 修复：先 mkdir -p 补目录；写入包进 { ...; } 2>/dev/null —— 不能写成
+# `>> file 2>/dev/null`，那样重定向从左到右生效，>> 打开失败时 bash 报错
+# 走的还是原 stderr（错误信息照样刷屏）。日志只是旁证，失败一律静默。
+mkdir -p "${TMP_DIR}" 2>/dev/null || true
+{
+    printf '%s - uninstall_callback: %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "app=${TRIM_APPNAME:-asterlink} removed; pkgvar(${VAR_DIR:-<unset>}) left to system policy" >> "${UNINSTALL_LOG}"
+} 2>/dev/null || true
+
+# 若 PID 文件还在且进程仍存活，做最后一次清理尝试（卸载后调 main 可能已不存在）
+PID_FILE="${VAR_DIR}/app.pid"
+if [ -n "${VAR_DIR}" ] && [ -r "${PID_FILE}" ]; then
+    pid="$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')"
+    case "${pid}" in
+        ""|*[!0-9]*) ;;
+        *)
+            if kill -0 "${pid}" 2>/dev/null; then
+                kill -TERM "${pid}" 2>/dev/null || true
+                sleep 1
+                kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    rm -f "${PID_FILE}" 2>/dev/null || true
+fi
+
+exit 0
